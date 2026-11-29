@@ -26,3 +26,21 @@ class wordclock_screen:
         self.misc    = [x - other for x in self.misc]
         self.matrix  = [[x - other for x in y] for y in self.matrix]
         return self
+
+    def rgb_frame(self):
+        """Pack the logical matrix in row order, followed by the minute LEDs."""
+        frame = bytearray()
+        for row in zip(*self.matrix):
+            for color in row:
+                frame.extend((color.r, color.g, color.b))
+        for color in self.minutes:
+            frame.extend((color.r, color.g, color.b))
+        return bytes(frame)
+
+    def load_rgb_frame(self, frame):
+        channels = iter(frame)
+        colors = (wcc.Color(r, g, b) for r, g, b in zip(channels, channels, channels))
+        for y in range(len(self.matrix[0])):
+            for column in self.matrix:
+                column[y] = next(colors)
+        self.minutes[:] = colors

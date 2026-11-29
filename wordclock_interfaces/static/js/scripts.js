@@ -120,7 +120,7 @@ var vm = new Vue(
 			xmlhttp.setRequestHeader("Content-Type", "application/json;charset=UTF-8");
 			xmlhttp.send(JSON.stringify({ "color_temperature": color_temperature }));
 		},
-		setColourWheel: function(color) {
+		setColourWheel: function(color, onComplete) {
 			var type;
 			if (this.switchWords) {
 				type = "words"
@@ -137,6 +137,7 @@ var vm = new Vue(
 			var xmlhttp = new XMLHttpRequest();
 			xmlhttp.open("POST", "/api/color");
 			xmlhttp.setRequestHeader("Content-Type", "application/json;charset=UTF-8");
+			xmlhttp.onloadend = onComplete;
 			xmlhttp.send(JSON.stringify({ "blue": color.rgb.b, "green": color.rgb.g, "red": color.rgb.r , "type": type}));
 		},
        	updateScrolltext: function() {
@@ -152,5 +153,29 @@ var vm = new Vue(
 	}
 });
 
-IroColorPicker.on('input:move', vm.setColourWheel);
-IroColorPicker.on('input:end', vm.setColourWheel);
+// Keep one preview request in flight so the final color is always applied last.
+var wheelTimer = null;
+var pendingWheelColor = null;
+var wheelBusy = false;
+
+function sendWheelColor() {
+    wheelTimer = null;
+    if (wheelBusy || !pendingWheelColor) return;
+    var color = pendingWheelColor;
+    pendingWheelColor = null;
+    wheelBusy = true;
+    vm.setColourWheel(color, function() {
+        wheelBusy = false;
+        if (wheelTimer === null) sendWheelColor();
+    });
+}
+
+IroColorPicker.on('input:move', function(color) {
+    pendingWheelColor = color;
+    if (wheelTimer === null) wheelTimer = setTimeout(sendWheelColor, 150);
+});
+IroColorPicker.on('input:end', function(color) {
+    clearTimeout(wheelTimer);
+    pendingWheelColor = color;
+    sendWheelColor();
+});

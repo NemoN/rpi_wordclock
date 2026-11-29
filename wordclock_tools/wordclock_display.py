@@ -1,13 +1,13 @@
 import configparser
 import fontdemo
-import itertools
 import logging
+import math
 import os
-from copy import copy, deepcopy
+from copy import deepcopy
 from functools import lru_cache
 from PIL import Image
 from . import wiring
-from time import sleep
+from time import monotonic, sleep
 from threading import Lock
 import wordclock_plugins.time_default.time_bavarian as time_bavarian
 import wordclock_plugins.time_default.time_dutch as time_dutch
@@ -25,7 +25,6 @@ import wordclock_plugins.time_default.time_swiss_german2 as time_swiss_german2
 import wordclock_plugins.time_default.time_swedish as time_swedish
 import wordclock_tools.wordclock_colors as wcc
 import wordclock_tools.wordclock_screen as wordclock_screen
-import colorsys
 
 
 @lru_cache(maxsize=16)
@@ -53,6 +52,7 @@ class wordclock_display:
         self.config = config
         self.base_path = config.get('wordclock', 'base_path')
         self.mutex = Lock()
+        self._animation = None
 
         self.setBrightness(config.getint('wordclock_display', 'brightness'))
 
@@ -165,7 +165,7 @@ class wordclock_display:
         """
         Sets the provided brightness to the wordclock display
         """
-        self.brightness = max(min(brightness, 255), 0)
+        self.brightness = int(max(min(brightness, 255), 0))
 
     def setBrightnessAndShow(self, brightness):
         """
@@ -173,7 +173,7 @@ class wordclock_display:
         """
         with self.mutex:
             self.setBrightness(brightness)
-        self.show()
+            self._show_next()
 
     def setColorBy1DCoordinates(self, ledCoordinates, color):
         """
@@ -254,13 +254,12 @@ class wordclock_display:
         """
         Set image (provided as absolute path) to current display
         """
-        img = Image.open(absPathToImage)
-        width, height = img.size
-        for x in range(0, width):
-            for y in range(0, height):
-                rgb_img = img.convert('RGB')
-                r, g, b = rgb_img.getpixel((x, y))
-                self.setColorBy2DCoordinates(x, y, wcc.Color(r, g, b))
+        with Image.open(absPathToImage) as img:
+            rgb = img.convert('RGB')
+            pixels = rgb.load()
+            for x in range(rgb.width):
+                for y in range(rgb.height):
+                    self.setColorBy2DCoordinates(x, y, wcc.Color(*pixels[x, y]))
         self.show()
 
     def animate(self, plugin, animationName, fps=10, count=1, invert=False):
@@ -301,34 +300,51 @@ class wordclock_display:
 
         fnt = fontdemo.Font(font, self.wcl.WCA_HEIGHT)
 
-        text_width, text_height, text_max_descent = fnt.text_dimensions(text)
         text_as_pixel = fnt.render_text(text)
+        text_width, text_height = text_as_pixel.width, text_as_pixel.height
+        width, height = self.get_wca_width(), self.get_wca_height()
+        foreground = (fg_color.r, fg_color.g, fg_color.b)
+        background = (bg_color.r, bg_color.g, bg_color.b)
+        steps = max(1, math.ceil(30 / fps))
+        palette = [bytes((bg * (steps - step) + fg * step) // steps
+                         for bg, fg in zip(background, foreground))
+                   for step in range(steps + 1)]
+        frame = bytearray(bytes(background) * (width * height + 4))
+
+        def draw(offset, fraction):
+            for y in range(min(text_height, height)):
+                for x in range(width):
+                    column = x + offset
+                    first = column < text_width and text_as_pixel.pixels[y * text_width + column]
+                    second = column + 1 < text_width and text_as_pixel.pixels[y * text_width + column + 1]
+                    level = (steps - fraction if first else 0) + (fraction if second else 0)
+                    index = (y * width + x) * 3
+                    frame[index:index + 3] = palette[level]
+            self.show_rgb_frame(frame)
 
         # Display text count times
-        for i in range(count):
-
-            # Erase previous content
-            self.setColorToAll(bg_color, includeMinutes=True)
-
-            # Assure here correct rendering, if the text does not fill the whole display
-            render_range = self.wcl.WCA_WIDTH if self.wcl.WCA_WIDTH < text_width else text_width
-            for y in range(text_height):
-                for x in range(render_range):
-                    self.setColorBy2DCoordinates(x, y, fg_color if text_as_pixel.pixels[y * text_width + x] else bg_color)
-
+        for _ in range(count):
             # Show first frame for 0.5 seconds
-            self.show()
+            draw(0, 0)
             if self.wci.waitForExit(0.5):
                 return
 
-            # Shift text from left to right to show all.
-            for cur_offset in range(text_width - self.wcl.WCA_WIDTH + 1):
-                for y in range(text_height):
-                    for x in range(self.wcl.WCA_WIDTH):
-                        self.setColorBy2DCoordinates(x, y, fg_color if text_as_pixel.pixels[y * text_width + x + cur_offset] else bg_color)
-                self.show()
-                if self.wci.waitForExit(1.0 / fps):
+            # Retain the requested character speed while interpolating between columns.
+            deadline = monotonic()
+            started = deadline
+            frame_period = 1.0 / (fps * steps)
+            total_steps = max(0, text_width - width + 1) * steps
+            for step in range(total_steps):
+                offset, fraction = divmod(step, steps)
+                draw(offset, fraction)
+                now = monotonic()
+                deadline = max(deadline + frame_period, now)
+                if self.wci.waitForExit(deadline - now):
                     return
+            elapsed = monotonic() - started
+            if total_steps and elapsed:
+                logging.info('Scrolling text: %d frames in %.2f s (%.2f fps)',
+                             total_steps, elapsed, total_steps / elapsed)
 
     def setMinutes(self, time, color):
         if time.minute % 5 != 0:
@@ -336,92 +352,108 @@ class wordclock_display:
                 self.transition_cache_next.minutes[i] = color
 
     def apply_brightness(self, color):
-        [h, s, v] = colorsys.rgb_to_hsv(color.r/255.0, color.g/255.0, color.b/255.0)
-        [r, g, b] = colorsys.hsv_to_rgb(h, s, v * self.brightness/255.0)
-        return wcc.Color(int(r*255.0), int(g*255.0), int(b*255.0))
+        levels = _brightness_levels(self.getBrightness())
+        return wcc.Color(levels[color.r], levels[color.g], levels[color.b])
 
-    def render_transition_step(self, transition_cache_step, scale_color=None):
-        if scale_color is None:
-            scale_color = self.apply_brightness
-        for x in range(self.get_wca_width()):
-            for y in range(self.get_wca_height()):
-                self.wcl.setColorBy2DCoordinates(self.strip, x, y, scale_color(transition_cache_step.matrix[x][y]))
-        for m in range(4):
-            self.wcl.setColorToMinute(self.strip, m + 1, scale_color(transition_cache_step.minutes[m]))
+    def _write_rgb_frame(self, frame, brightness):
+        """Called with the display lock held. Scale once, then use the active strip."""
+        if brightness != 255:
+            frame = bytes(frame).translate(_brightness_levels(brightness))
+        if hasattr(type(self.strip), 'show_rgb_frame'):
+            self.strip.show_rgb_frame(frame)
+            return
+
+        channels = iter(frame)
+        for y in range(self.get_wca_height()):
+            for x in range(self.get_wca_width()):
+                color = wcc.Color(next(channels), next(channels), next(channels))
+                self.wcl.setColorBy2DCoordinates(self.strip, x, y, color)
+        for minute in range(1, 5):
+            color = wcc.Color(next(channels), next(channels), next(channels))
+            self.wcl.setColorToMinute(self.strip, minute, color)
         self.strip.show()
+
+    def render_transition_step(self, screen, scale_color=None):
+        with self.mutex:
+            if scale_color is None:
+                self._write_rgb_frame(screen.rgb_frame(), self.brightness)
+            else:
+                for x, column in enumerate(screen.matrix):
+                    for y, color in enumerate(column):
+                        self.wcl.setColorBy2DCoordinates(self.strip, x, y, scale_color(color))
+                for minute, color in enumerate(screen.minutes, 1):
+                    self.wcl.setColorToMinute(self.strip, minute, scale_color(color))
+                self.strip.show()
 
     def show_rgb_frame(self, frame):
         """Show row-major RGB bytes followed by the four minute pixels."""
-        width, height = self.get_wca_width(), self.get_wca_height()
-        if len(frame) != (width * height + 4) * 3:
+        if len(frame) != (self.get_wca_width() * self.get_wca_height() + 4) * 3:
             raise ValueError('Unexpected RGB frame size')
-
-        pixels = iter(frame)
-        colors = (wcc.Color(r, g, b) for r, g, b in zip(pixels, pixels, pixels))
         with self.mutex:
+            self._animation = None
             screen = self.transition_cache_next
-            for y in range(height):
-                for column in screen.matrix:
-                    column[y] = next(colors)
-            screen.minutes[:] = colors
-
-            # Each incoming frame creates fresh colors. Copy the containers so
-            # edits to the next screen do not replace pixels on the active one.
-            current = copy(screen)
+            screen.load_rgb_frame(frame)
+            current = self.transition_cache_curr
             current.matrix = [column.copy() for column in screen.matrix]
             current.minutes = screen.minutes.copy()
             current.misc = screen.misc.copy()
-            self.transition_cache_curr = current
+            self._write_rgb_frame(frame, self.brightness)
 
-            brightness = self.getBrightness()
-            show_on_strip = getattr(type(self.strip), 'show_rgb_frame', None)
-            if show_on_strip is not None:
-                if brightness != 255:
-                    frame = bytes(frame).translate(_brightness_levels(brightness))
-                show_on_strip(self.strip, frame)
+    def _snapshot_next(self):
+        screen = self.transition_cache_next
+        frame = screen.rgb_frame()
+        self.transition_cache_curr.load_rgb_frame(frame)
+        self.transition_cache_curr.misc = deepcopy(screen.misc)
+        return frame
+
+    def _show_next(self):
+        self._animation = None
+        self._write_rgb_frame(self._snapshot_next(), self.brightness)
+
+    def show(self, animation=None, animation_speed=5):
+        with self.mutex:
+            if self.fps <= 0 or animation_speed <= 0 or animation not in ('typewriter', 'fadeOutIn'):
+                self._show_next()
                 return
 
-            if brightness == 255:
-                def scale_color(color):
-                    return color
-            else:
-                levels = _brightness_levels(brightness)
+            token = self._animation = object()
+            brightness = self.brightness
+            previous = self.transition_cache_curr.rgb_frame()
+            target = self._snapshot_next()
+            if animation == 'typewriter':
+                width = self.get_wca_width()
+                offsets = [3 * (y * width + x)
+                           for y in range(self.get_wca_height()) for x in range(width)
+                           if self.transition_cache_next.matrix[x][y] is not wcc.BLACK]
 
-                def scale_color(color):
-                    return wcc.Color(levels[color.r], levels[color.g], levels[color.b])
-
-            self.render_transition_step(current, scale_color)
-
-    def show(self, animation = None, animation_speed = 5):
-        """
-        This function provides the current color settings to the LEDs
-        """
-        animation = None if self.fps == 0 else animation
-
+        # A concurrent brightness change or a newer frame supersedes this animation.
         if animation == 'typewriter':
-            transition_cache = wordclock_screen.wordclock_screen(self)
-            for y in range(self.get_wca_height()):
-                for x in range(self.get_wca_width()):
-                    if self.transition_cache_next.matrix[x][y] is not wcc.BLACK:
-                        transition_cache.matrix[x][y] = self.transition_cache_next.matrix[x][y]
-                        self.render_transition_step(transition_cache)
-                        sleep(1.0/animation_speed)
-            self.transition_cache_curr = deepcopy(self.transition_cache_next)
-            self.render_transition_step(self.transition_cache_curr)
-        elif animation == 'fadeOutIn':
-            with self.mutex:
-                brightness = self.getBrightness()
-                while self.getBrightness() > 0:
-                    self.setBrightness(self.getBrightness() - animation_speed)
-                    self.render_transition_step(self.transition_cache_curr)
-                    sleep(1.0/self.fps)
-                self.transition_cache_curr = deepcopy(self.transition_cache_next)
-                while self.getBrightness() < brightness:
-                    self.setBrightness(self.getBrightness() + animation_speed)
-                    self.render_transition_step(self.transition_cache_curr)
-                    sleep(1.0/self.fps)
-        else: # no animation
-            with self.mutex:
-                self.transition_cache_curr = deepcopy(self.transition_cache_next)
-                self.render_transition_step(self.transition_cache_curr)
+            partial = bytearray(len(target))
+            for offset in offsets:
+                partial[offset:offset + 3] = target[offset:offset + 3]
+                with self.mutex:
+                    if self._animation is not token:
+                        return
+                    self._write_rgb_frame(partial, brightness)
+                sleep(1.0 / animation_speed)
+        else:
+            deadline = monotonic()
+            fade_steps = math.ceil(brightness / animation_speed)
+            for step in range(1, 2 * fade_steps):
+                if step <= fade_steps:
+                    frame = previous
+                    level = max(0, brightness - step * animation_speed)
+                else:
+                    frame = target
+                    level = (step - fade_steps) * animation_speed
+                with self.mutex:
+                    if self._animation is not token:
+                        return
+                    self._write_rgb_frame(frame, level)
+                deadline += 1.0 / self.fps
+                sleep(max(0, deadline - monotonic()))
 
+        with self.mutex:
+            if self._animation is token:
+                self._write_rgb_frame(target, brightness)
+                self._animation = None

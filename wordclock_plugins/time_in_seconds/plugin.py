@@ -1,6 +1,5 @@
 import datetime
 import os
-import time
 from .time_seconds import time_seconds
 import wordclock_tools.wordclock_colors as wcc
 
@@ -31,32 +30,29 @@ class plugin:
         """
         Displays time until aborted by user interaction on pin button_return
         """
-        # Some initializations of the "previous" second
-        prev_sec = -1
-
+        previous_second = None
+        last_level = None
         while True:
-            # Get current time
-            now_sec = datetime.datetime.now().second
-            # Check, if a second has passed (to render the new time)
-            if prev_sec != now_sec:
-                self.show_time(wcd, wci, now_sec)
-                prev_sec = now_sec
-            event = wci.waitForEvent(0.05)
-            if (event == wci.EVENT_BUTTON_RETURN) \
-                    or (event == wci.EVENT_EXIT_PLUGIN) \
-                    or (event == wci.EVENT_NEXT_PLUGIN_REQUESTED):
-                return
+            now = datetime.datetime.now()
+            if now.second != previous_second:
+                current = self.taw.get_time(now.second)
+                fading = set(self.taw.get_time((now.second - 1) % 60)).difference(current)
+                wcd.setColorToAll(self.bg_color, includeMinutes=True)
+                wcd.setColorBy1DCoordinates(current, self.word_color)
+                previous_second = now.second
+                last_level = None
 
-    def show_time(self, wcd, wci, currentSecond):
-        # Set background color
-        wcd.setColorToAll(self.bg_color, includeMinutes=True)
-        # show seconds based on numbers defined in time_seconds
-        for i in range(110, -1, int(-110 / 11)):
-            # previous seconds, dimming down
-            taw_indices = self.taw.get_time(currentSecond - 1 if currentSecond != 0 else 59)
-            wcd.setColorBy1DCoordinates(taw_indices, wcc.Color(i, i, i))
-            # current seconds
-            taw_indices = self.taw.get_time(currentSecond)
-            wcd.setColorBy1DCoordinates(taw_indices, self.word_color)
-            wcd.show()
-            time.sleep(0.05)
+            # Fade the previous digits in twelve 50 ms steps, anchored to wall time.
+            step = now.microsecond // 50000
+            level = max(0, 110 - 10 * step)
+            if level != last_level:
+                wcd.setColorBy1DCoordinates(fading, wcc.Color(level, level, level))
+                wcd.show()
+                last_level = level
+
+            delay = (step + 1) * 50000 if level else 1000000
+            deadline = now.replace(microsecond=0) + datetime.timedelta(microseconds=delay)
+            timeout = max(0, (deadline - datetime.datetime.now()).total_seconds())
+            if wci.waitForEvent(timeout) in (wci.EVENT_BUTTON_RETURN, wci.EVENT_EXIT_PLUGIN,
+                                              wci.EVENT_NEXT_PLUGIN_REQUESTED):
+                return

@@ -67,8 +67,6 @@ class plugin:
         self.field = [[None for _ in range(W)] for _ in range(H)]
         lines = 0
 
-        lastevent = -1
-
         while True:
             # choose brick and rotation
             brick = random.choice(self.bricks).clone()
@@ -79,7 +77,7 @@ class plugin:
             y = -brick.padTop - brick.innerHeight + 1
 
             # drop brick
-            t = time.time()
+            t = time.monotonic()
             while True:
                 # check for collision
                 if self.collision(brick, x, y):
@@ -96,14 +94,14 @@ class plugin:
                 self.carve(brick, x, y)
                 self.draw(wcd)
 
-                event = wci.waitForEvent(0.01)
-                # check the time
-                d = time.time() - t
-                timeout = d > max(0.2, (0.5 - 0.02 * lines))  # make game harder over time
+                deadline = t + max(0.2, 0.5 - 0.02 * lines)
+                event = wci.waitForEvent(max(0, deadline - time.monotonic()))
+                if event in (wci.EVENT_EXIT_PLUGIN, wci.EVENT_NEXT_PLUGIN_REQUESTED):
+                    return
+                timeout = time.monotonic() >= deadline
                 if timeout and H - brick.innerHeight - brick.padTop == y:
                     # at end of field: settle brick and move on
                     lines += self.clear_lines(wcd)
-                    lastevent = -1
                     break;
 
                 # remove brick again (do not redraw by now)
@@ -111,12 +109,7 @@ class plugin:
 
                 if timeout:  # next line
                     y += 1
-                    t = time.time()
-
-                if lastevent == event:
-                    continue
-
-                lastevent = event
+                    t = time.monotonic()
 
                 if event == wci.EVENT_BUTTON_RETURN:
                     brickr = brick.rotate_cw()
@@ -142,8 +135,6 @@ class plugin:
                     nx = min(x + 1, W - brick.innerWidth - brick.padLeft)
                     if not self.collision(brick, nx, y):
                         x = nx
-                elif event == wci.EVENT_EXIT_PLUGIN or event == wci.EVENT_NEXT_PLUGIN_REQUESTED:
-                    return
 
     def clear_lines(self, wcd):
         # get all full lines

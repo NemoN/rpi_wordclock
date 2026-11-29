@@ -136,8 +136,7 @@ class plugin:
         """
         Displays time until aborted by user interaction on pin button_return
         """
-        # Some initializations of the "previous" minute
-        prev_min = -1
+        previous_minute = None
         if self.use_brightness_sensor:
             sensorMax = 100.0
             sensorCurrent = 120.0
@@ -171,7 +170,8 @@ class plugin:
                     print("Date and time not set")
 
             # Check, if a minute has passed (to render the new time)
-            if prev_min < now.minute:
+            minute = now.replace(second=0, microsecond=0)
+            if minute != previous_minute:
                 sleepActive = \
                     self.sleep_begin <= now.time() < self.sleep_end or \
                     self.sleep_end < self.sleep_begin <= now.time() <= datetime.time(23, 59, 59) or \
@@ -186,7 +186,7 @@ class plugin:
                     animation = self.animation if now.minute%5 == 0 else 'None'
 
                 self.show_time(wcd, wci, animation, animation_speed=self.animation_speed)
-                prev_min = -1 if now.minute == 59 else now.minute
+                previous_minute = minute
 
             if newBrightness != self.brightness_mode_pos:
                 self.brightness_mode_pos = newBrightness

@@ -6,6 +6,19 @@ from wordclock_plugins.tetris.plugin import plugin as Tetris
 class plugin(Tetris):
     def __init__(self, config):
         super().__init__(config)
+        self.rotations = {}
+        for original in self.bricks:
+            variants = []
+            shapes = set()
+            piece = original
+            for _ in range(4):
+                shape = tuple(tuple(row[piece.padLeft:piece.padLeft + piece.innerWidth])
+                              for row in piece.layout[piece.padTop:piece.padTop + piece.innerHeight])
+                if shape not in shapes:
+                    variants.append(piece)
+                    shapes.add(shape)
+                piece = piece.rotate_cw()
+            self.rotations[original] = variants
         self.name = 'tetris_auto'
         self.pretty_name = 'Tetris Auto'
         self.description = 'Tetris plays automatically and restarts.'
@@ -18,7 +31,7 @@ class plugin(Tetris):
             self.field = [[None for _ in range(width)] for _ in range(height)]
             wcd.resetDisplay()
             while True:
-                piece = random.choice(self.bricks).clone()
+                piece = random.choice(self.bricks)
                 placement = self.choose_placement(piece, width, height)
                 if placement is None:
                     break
@@ -41,9 +54,7 @@ class plugin(Tetris):
 
     def choose_placement(self, piece, width, height):
         best = None
-        for rotation in range(4):
-            if rotation:
-                piece = piece.rotate_cw()
+        for piece in self.rotations[piece]:
             for x in range(-piece.padLeft, width - piece.innerWidth - piece.padLeft + 1):
                 y = -piece.padTop - piece.innerHeight + 1
                 if self.collision(piece, x, y):

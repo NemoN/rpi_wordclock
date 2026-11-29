@@ -52,13 +52,17 @@ class Display:
     def __init__(self):
         self.frame = None
         self.shown = threading.Event()
+        self.probed = threading.Event()
 
     def get_wca_width(self): return 11
     def get_wca_height(self): return 10
 
     def show_rgb_frame(self, frame):
-        self.frame = bytes(frame)
-        self.shown.set()
+        if any(frame):
+            self.frame = bytes(frame)
+            self.shown.set()
+        else:
+            self.probed.set()
 
 
 class Events:
@@ -85,12 +89,17 @@ class PluginTests(unittest.TestCase):
         thread = threading.Thread(target=receiver.run, args=(display, events), daemon=True)
         thread.start()
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            address = ('127.0.0.1', port)
+            # Wait for an acknowledged probe before sending the two frame parts.
+            # The receiver may still be binding when the first datagram arrives.
             deadline = time.monotonic() + 2
-            while not display.shown.is_set() and time.monotonic() < deadline:
-                sender.sendto(packet(b'\x01\x02\x03', flags=0x40), ('127.0.0.1', port))
-                sender.sendto(packet(b'\x04\x05\x06', offset=330), ('127.0.0.1', port))
-                display.shown.wait(0.05)
-        self.assertTrue(display.shown.is_set())
+            while not display.probed.is_set() and time.monotonic() < deadline:
+                sender.sendto(packet(), address)
+                display.probed.wait(0.05)
+            self.assertTrue(display.probed.is_set(), 'receiver did not answer the probe')
+            sender.sendto(packet(b'\x01\x02\x03', flags=0x40), address)
+            sender.sendto(packet(b'\x04\x05\x06', offset=330), address)
+            self.assertTrue(display.shown.wait(2), 'receiver did not show the split frame')
         self.assertEqual(display.frame, b'\x01\x02\x03' + bytes(327) + b'\x04\x05\x06' + bytes(9))
         thread.join(3)
         self.assertFalse(thread.is_alive(), 'receiver did not return after inactivity')
