@@ -78,6 +78,7 @@ class plugin:
 
             # drop brick
             t = time.monotonic()
+            last_drawn = None
             while True:
                 # check for collision
                 if self.collision(brick, x, y):
@@ -90,9 +91,11 @@ class plugin:
                     lines += self.clear_lines(wcd)  # clear full lines
                     break;
 
-                # brick and redraw
                 self.carve(brick, x, y)
-                self.draw(wcd)
+                placement = (x, y, brick.layout)
+                if placement != last_drawn:
+                    self.draw(wcd)
+                    last_drawn = placement
 
                 deadline = t + max(0.2, 0.5 - 0.02 * lines)
                 event = wci.waitForEvent(max(0, deadline - time.monotonic()))
